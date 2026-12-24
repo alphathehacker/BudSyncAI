@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import com.budsync.ai.model.AiAudioState
 import com.budsync.ai.model.AncProfile
 import com.budsync.ai.model.AudioControlMode
+import com.budsync.ai.model.MaskSoundType
 import com.budsync.ai.ui.components.SpectrumVisualizer
 import com.budsync.ai.ui.theme.AccentAmber
 import com.budsync.ai.ui.theme.AccentCyan
@@ -69,7 +71,10 @@ fun AiSoundScreen(
     onRequestMicPermission: () -> Unit,
     onSelectMode: (AudioControlMode) -> Unit,
     onSelectProfile: (AncProfile) -> Unit,
+    onSelectMaskSound: (MaskSoundType) -> Unit,
     onAlwaysOnChange: (Boolean) -> Unit,
+    onAdaptiveVolumeChange: (Boolean) -> Unit,
+    onNoiseGateChange: (Boolean) -> Unit,
     onAutoPauseCallsChange: (Boolean) -> Unit,
     onSpikeProtectionChange: (Boolean) -> Unit,
     onAmbientGainChange: (Float) -> Unit,
@@ -98,7 +103,7 @@ fun AiSoundScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(text = "AI Sound Studio", style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        text = "Always-On FFT Noise Control & Transparency",
+                        text = "Silent-First AI Noise Control & Transparency",
                         style = MaterialTheme.typography.labelMedium
                     )
                 }
@@ -159,7 +164,7 @@ fun AiSoundScreen(
                                     color = AccentAmber
                                 )
                                 Text(
-                                    text = "Needed for real-time FFT noise cancellation",
+                                    text = "Needed for real-time ambient dB & auto-volume",
                                     style = MaterialTheme.typography.labelSmall
                                 )
                             }
@@ -176,7 +181,7 @@ fun AiSoundScreen(
             }
         }
 
-        // Live FFT Ambient Visualizer & AI Diagnostics Card
+        // Live FFT Ambient Visualizer & Diagnostics Card
         item {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -221,7 +226,7 @@ fun AiSoundScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = state.environment.suggestion,
+                                text = state.statusMessage,
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
@@ -249,15 +254,18 @@ fun AiSoundScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Telemetry pills row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         TelemetryStatCard(
-                            label = "Shield",
-                            value = "${state.reductionEstimatePercent}%",
-                            accent = AccentViolet,
+                            label = if (state.maskSoundType == MaskSoundType.SILENT) "Auto-Vol" else "Sound",
+                            value = if (state.maskSoundType == MaskSoundType.SILENT) {
+                                if (state.adaptiveVolBoostSteps > 0) "+${state.adaptiveVolBoostSteps} step" else "0 (Silent)"
+                            } else {
+                                "${state.reductionEstimatePercent}%"
+                            },
+                            accent = if (state.maskSoundType == MaskSoundType.SILENT) AccentEmerald else AccentViolet,
                             modifier = Modifier.weight(1f)
                         )
                         TelemetryStatCard(
@@ -302,16 +310,16 @@ fun AiSoundScreen(
                     onClick = { onSelectMode(AudioControlMode.OFF) }
                 )
                 ModeOptionRow(
-                    title = "AI Adaptive Noise Cancellation",
-                    subtitle = "Always-on FFT classifier + spectral shield & spike damping",
+                    title = "AI Noise Control (No Air Noise)",
+                    subtitle = "Always-on ambient monitor + smart auto-volume (silent by default)",
                     icon = Icons.Rounded.AutoAwesome,
                     accent = AccentViolet,
                     selected = state.mode == AudioControlMode.AI_ANC,
                     onClick = { onSelectMode(AudioControlMode.AI_ANC) }
                 )
                 ModeOptionRow(
-                    title = "Transparency Mode (Pass-Through)",
-                    subtitle = "Hear voices & surroundings via phone mic with Voice Focus",
+                    title = "Transparency Mode (Hiss-Gated)",
+                    subtitle = "Hear nearby voices with mic noise gate & hiss-cut filter",
                     icon = Icons.Rounded.Hearing,
                     accent = AccentAmber,
                     selected = state.mode == AudioControlMode.TRANSPARENCY,
@@ -320,10 +328,77 @@ fun AiSoundScreen(
             }
         }
 
+        // Background Sound Choice (Defaults to SILENT — NO air noise!)
+        item {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = BgCard,
+                border = BorderStroke(
+                    1.dp,
+                    if (state.maskSoundType == MaskSoundType.SILENT) AccentEmerald.copy(alpha = 0.45f) else BorderSubtle
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VolumeOff,
+                            contentDescription = null,
+                            tint = AccentEmerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(text = "Background Sound (Optional)", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MaskSoundType.entries.forEach { sound ->
+                            val selected = state.maskSoundType == sound
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectMaskSound(sound) },
+                                label = {
+                                    Text(
+                                        text = sound.label,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentEmerald.copy(alpha = 0.20f),
+                                    selectedLabelColor = AccentEmerald,
+                                    containerColor = BgCardElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = BorderSubtle,
+                                    selectedBorderColor = AccentEmerald
+                                )
+                            )
+                        }
+                    }
+                    Text(
+                        text = state.maskSoundType.description,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        }
+
         // AI Cancellation Profiles
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(text = "AI Cancellation Profile", style = MaterialTheme.typography.titleMedium)
+                Text(text = "AI Environment Profile", style = MaterialTheme.typography.titleMedium)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -363,7 +438,7 @@ fun AiSoundScreen(
             }
         }
 
-        // Always-On Background & Smart Protection Controls
+        // Always-On Protection Controls
         item {
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -385,23 +460,31 @@ fun AiSoundScreen(
                             tint = AccentEmerald,
                             modifier = Modifier.size(18.dp)
                         )
-                        Text(text = "Always-On Protection", style = MaterialTheme.typography.titleMedium)
+                        Text(text = "Smart Features & Protection", style = MaterialTheme.typography.titleMedium)
                     }
 
                     SettingToggleRow(
-                        title = "Always-On Background Service",
-                        subtitle = "Keeps AI Noise Control running with screen off or in other apps",
-                        checked = state.isAlwaysOnEnabled,
+                        title = "Smart Auto-Volume (Silent)",
+                        subtitle = "Gently raises music +1/+2 steps in loud traffic & lowers in quiet rooms",
+                        checked = state.adaptiveVolumeEnabled,
                         accent = AccentEmerald,
-                        onCheckedChange = onAlwaysOnChange
+                        onCheckedChange = onAdaptiveVolumeChange
                     )
 
                     SettingToggleRow(
-                        title = "Spike Protection (Fast Attack)",
-                        subtitle = "Rapidly cushions sudden horns, doors & loud bursts",
-                        checked = state.spikeProtectionEnabled,
-                        accent = AccentViolet,
-                        onCheckedChange = onSpikeProtectionChange
+                        title = "Hiss Noise Gate (Transparency)",
+                        subtitle = "Mutes mic background hiss when nobody around you is speaking",
+                        checked = state.noiseGateEnabled,
+                        accent = AccentAmber,
+                        onCheckedChange = onNoiseGateChange
+                    )
+
+                    SettingToggleRow(
+                        title = "Always-On Background Service",
+                        subtitle = "Keeps monitoring active with screen off or in other apps",
+                        checked = state.isAlwaysOnEnabled,
+                        accent = AccentEmerald,
+                        onCheckedChange = onAlwaysOnChange
                     )
 
                     SettingToggleRow(
@@ -415,7 +498,7 @@ fun AiSoundScreen(
             }
         }
 
-        // Tuning Sliders
+        // Fine-Tuning Sliders
         item {
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -429,27 +512,43 @@ fun AiSoundScreen(
                 ) {
                     Text(text = "Fine-Tuning", style = MaterialTheme.typography.titleMedium)
 
-                    Column {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("AI Shield Depth", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "${(state.maskingIntensity * 100).roundToInt()}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = AccentViolet
+                    if (state.maskSoundType != MaskSoundType.SILENT) {
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("${state.maskSoundType.label} Volume", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "${(state.maskingIntensity * 100).roundToInt()}%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AccentViolet
+                                )
+                            }
+                            Slider(
+                                value = state.maskingIntensity,
+                                onValueChange = onMaskingIntensityChange,
+                                valueRange = 0f..1f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = AccentViolet,
+                                    activeTrackColor = AccentViolet,
+                                    inactiveTrackColor = BorderSubtle
+                                )
                             )
                         }
-                        Slider(
-                            value = state.maskingIntensity,
-                            onValueChange = onMaskingIntensityChange,
-                            valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = AccentViolet,
-                                activeTrackColor = AccentViolet,
-                                inactiveTrackColor = BorderSubtle
-                            )
+                        SettingToggleRow(
+                            title = "Spike Protection (Fast Attack)",
+                            subtitle = "Rapidly softens sudden noise spikes in Warm Hum / Blanket",
+                            checked = state.spikeProtectionEnabled,
+                            accent = AccentViolet,
+                            onCheckedChange = onSpikeProtectionChange
+                        )
+                        SettingToggleRow(
+                            title = "Adaptive Auto-Level",
+                            subtitle = "Auto-adjusts optional comfort sound with room dB",
+                            checked = state.adaptiveAutoMask,
+                            accent = AccentViolet,
+                            onCheckedChange = onAdaptiveAutoMaskChange
                         )
                     }
 
@@ -468,7 +567,7 @@ fun AiSoundScreen(
                         Slider(
                             value = state.ambientGain,
                             onValueChange = onAmbientGainChange,
-                            valueRange = 0.2f..2.0f,
+                            valueRange = 0.2f..1.8f,
                             colors = SliderDefaults.colors(
                                 thumbColor = AccentAmber,
                                 activeTrackColor = AccentAmber,
@@ -478,16 +577,8 @@ fun AiSoundScreen(
                     }
 
                     SettingToggleRow(
-                        title = "Adaptive Auto-Mask",
-                        subtitle = "Auto-scales shield depth based on live FFT noise floor",
-                        checked = state.adaptiveAutoMask,
-                        accent = AccentViolet,
-                        onCheckedChange = onAdaptiveAutoMaskChange
-                    )
-
-                    SettingToggleRow(
                         title = "Voice Focus Filter",
-                        subtitle = "High-pass filter emphasizing speech in Transparency Mode",
+                        subtitle = "Band-limits Transparency to speech frequencies (260Hz–3.8kHz)",
                         checked = state.voiceFocusEnabled,
                         accent = AccentAmber,
                         onCheckedChange = onVoiceFocusChange
@@ -496,7 +587,7 @@ fun AiSoundScreen(
             }
         }
 
-        // Honest Hardware Note
+        // Clear & Honest Physics/Hardware Explanation
         item {
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -516,13 +607,13 @@ fun AiSoundScreen(
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(
-                            text = "How always-on AI cancellation works",
+                            text = "Why it's silent now (No more air noise)",
                             style = MaterialTheme.typography.labelMedium,
                             color = TextPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Because generic Bluetooth earbuds don't expose hardware ANC DSP chips, BudSync AI runs an always-on foreground service with 512-point FFT spectral classification, fast spike damping, and tailored brown/pink noise shielding—plus a quick Turn Off button right in your notification shade.",
+                            text = "The rushing 'air noise' you heard before was the brown/pink masking sound. True silent ANC (anti-phase wave cancellation) requires built-in earbud DSP chips because Bluetooth has ~150 ms delay. Now AI Noise Control defaults to SILENT (zero added hiss) and focuses on Smart Auto-Volume and hiss-gated Transparency.",
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -548,7 +639,7 @@ private fun TelemetryStatCard(
     ) {
         Text(
             text = value,
-            fontSize = 15.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
             color = accent
         )

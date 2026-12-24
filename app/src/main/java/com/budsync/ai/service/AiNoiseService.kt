@@ -44,7 +44,7 @@ class AiNoiseService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                AiAudioEngine.stopAll()
+                AiAudioEngine.stopAll(this)
                 stopSelfClean()
                 return START_NOT_STICKY
             }
@@ -133,12 +133,14 @@ class AiNoiseService : Service() {
             else -> "AI Noise Control • ${snap.ancProfile.label}"
         }
 
-        val text = if (snap.isPausedForCall) {
-            "Will resume automatically when your call ends"
-        } else if (mode == AudioControlMode.TRANSPARENCY) {
-            "${snap.environment.label} • ${snap.ambientDb.roundToInt()} dB ambient"
-        } else {
-            "${snap.environment.label} • ${snap.ambientDb.roundToInt()} dB • Shield ${snap.reductionEstimatePercent}%"
+        val text = when {
+            snap.isPausedForCall -> "Will resume automatically when your call ends"
+            mode == AudioControlMode.TRANSPARENCY ->
+                "${snap.environment.label} • ${snap.ambientDb.roundToInt()} dB • Hiss gate ${if (snap.noiseGateEnabled) "ON" else "OFF"}"
+            snap.maskSoundType == com.budsync.ai.model.MaskSoundType.SILENT ->
+                "${snap.environment.label} • ${snap.ambientDb.roundToInt()} dB • Silent (no air noise)"
+            else ->
+                "${snap.environment.label} • ${snap.ambientDb.roundToInt()} dB • ${snap.maskSoundType.label}"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

@@ -18,6 +18,7 @@ import com.budsync.ai.model.EqPreset
 import com.budsync.ai.model.EqualizerState
 import com.budsync.ai.model.FindBudsState
 import com.budsync.ai.model.FindSide
+import com.budsync.ai.model.MaskSoundType
 import com.budsync.ai.model.MediaState
 import com.budsync.ai.service.AiNoiseService
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,7 +76,7 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
     fun setAudioMode(mode: AudioControlMode) {
         if (mode == AudioControlMode.OFF) {
             AiNoiseService.stop(appContext)
-            AiAudioEngine.stopAll()
+            AiAudioEngine.stopAll(appContext)
             return
         }
         if (findState.value.isPlaying) {
@@ -104,6 +105,9 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
 
     fun hasMicPermission(): Boolean = AiAudioEngine.hasMicPermission(appContext)
     fun setAncProfile(profile: AncProfile) = AiAudioEngine.setAncProfile(profile)
+    fun setMaskSoundType(type: MaskSoundType) = AiAudioEngine.setMaskSoundType(type)
+    fun setAdaptiveVolumeEnabled(enabled: Boolean) = AiAudioEngine.setAdaptiveVolumeEnabled(enabled)
+    fun setNoiseGateEnabled(enabled: Boolean) = AiAudioEngine.setNoiseGateEnabled(enabled)
     fun setAutoPauseOnCalls(enabled: Boolean) = AiAudioEngine.setAutoPauseOnCalls(enabled)
     fun setSpikeProtection(enabled: Boolean) = AiAudioEngine.setSpikeProtection(enabled)
     fun setAmbientGain(gain: Float) = AiAudioEngine.setAmbientGain(gain)

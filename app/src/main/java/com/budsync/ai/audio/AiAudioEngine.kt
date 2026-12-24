@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import com.budsync.ai.model.AiAudioState
 import com.budsync.ai.model.AncProfile
 import com.budsync.ai.model.AudioControlMode
+import com.budsync.ai.model.MaskSoundType
 import com.budsync.ai.model.NoiseEnvironment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,13 +41,13 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Enhanced on-device AI Noise Cancellation & Transparency Engine.
- * Uses a 512-point Hann-windowed Radix-2 FFT for real-time 5-band spectral
- * analysis, rolling noise-floor tracking, fast-attack/slow-release spike
- * damping, phone-call auto-pause, and adaptive noise-shaping synthesis.
+ * Enhanced on-device AI Noise Control & Transparency Engine.
+ * Defaults to SILENT mode (zero artificial air/hiss noise!) using live
+ * 512-point FFT ambient analysis to drive optional smart media volume
+ * adaptation and hiss-gated Transparency Mode.
  *
- * Designed as a process-wide singleton so [com.budsync.ai.service.AiNoiseService]
- * keeps it alive persistently in the background while the UI stays synced.
+ * Users who explicitly want sound masking can opt into a gentle Warm Hum
+ * or heavily low-passed Soft Blanket (<220 Hz, no harsh white/pink hiss).
  */
 object AiAudioEngine {
 
@@ -60,7 +61,9 @@ object AiAudioEngine {
     // Smoothed class scores for hysteresis so environment doesn't flicker
     private var envScores = FloatArray(NoiseEnvironment.entries.size) { 0.2f }
     private var rollingNoiseFloorDb = 34f
-    private var smoothMaskGain = 0.25f
+    private var smoothMaskGain = 0.0f
+    private var baselineMediaVolume: Int? = null
+    private var appliedBoostSteps = 0
 
     fun hasMicPermission(context: Context): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -74,12 +77,14 @@ object AiAudioEngine {
         stopEngineLoopOnly()
 
         if (mode == AudioControlMode.OFF) {
+            restoreBaselineVolume(appContext)
             _state.update {
                 it.copy(
                     mode = AudioControlMode.OFF,
                     isEngineRunning = false,
                     isPausedForCall = false,
                     isSimulatedFeed = false,
+                    adaptiveVolBoostSteps = 0,
                     ambientDb = 36f,
                     reductionEstimatePercent = 0,
                     spectrumBars = List(20) { 0.10f },
@@ -87,6 +92,16 @@ object AiAudioEngine {
                 )
             }
             return
+        }
+
+        // Capture user's current media volume once so adaptive boost can safely restore it
+        if (baselineMediaVolume == null) {
+            try {
+                val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                baselineMediaVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                appliedBoostSteps = 0
+            } catch (_: Throwable) {
+            }
         }
 
         val hasPerm = hasMicPermission(appContext)
@@ -98,9 +113,11 @@ object AiAudioEngine {
                 isSimulatedFeed = !hasPerm,
                 statusMessage = if (hasPerm) {
                     if (mode == AudioControlMode.TRANSPARENCY) {
-                        "Live FFT Transparency pass-through active"
+                        "Hiss-gated Transparency pass-through active"
+                    } else if (it.maskSoundType == MaskSoundType.SILENT) {
+                        "Silent AI Monitor active — zero added air noise"
                     } else {
-                        "Always-on AI Noise Control (${it.ancProfile.label})"
+                        "AI Noise Control • ${it.maskSoundType.label}"
                     }
                 } else {
                     "Preview analyzer active (allow mic for live FFT audio)"
@@ -123,13 +140,43 @@ object AiAudioEngine {
         _state.update { it.copy(isAlwaysOnEnabled = enabled) }
     }
 
+    fun setMaskSoundType(type: MaskSoundType) {
+        _state.update {
+            it.copy(
+                maskSoundType = type,
+                statusMessage = when {
+                    it.mode != AudioControlMode.AI_ANC -> it.statusMessage
+                    type == MaskSoundType.SILENT -> "Silent AI Monitor active — zero added air noise"
+                    else -> "AI Noise Control • ${type.label}"
+                }
+            )
+        }
+    }
+
+    fun setAdaptiveVolumeEnabled(enabled: Boolean) {
+        _state.update {
+            it.copy(
+                adaptiveVolumeEnabled = enabled,
+                adaptiveVolBoostSteps = if (!enabled) 0 else it.adaptiveVolBoostSteps
+            )
+        }
+    }
+
+    fun setNoiseGateEnabled(enabled: Boolean) {
+        _state.update { it.copy(noiseGateEnabled = enabled) }
+    }
+
     fun setAncProfile(profile: AncProfile) {
         _state.update {
             it.copy(
                 ancProfile = profile,
                 maskingIntensity = if (profile == AncProfile.AUTO_AI) it.maskingIntensity else profile.baseDepth,
                 statusMessage = if (it.mode == AudioControlMode.AI_ANC) {
-                    "AI Noise Control • ${profile.label} profile active"
+                    if (it.maskSoundType == MaskSoundType.SILENT) {
+                        "Silent AI • ${profile.label} profile"
+                    } else {
+                        "AI Noise Control • ${profile.label} (${it.maskSoundType.label})"
+                    }
                 } else {
                     it.statusMessage
                 }
@@ -161,8 +208,11 @@ object AiAudioEngine {
         _state.update { it.copy(adaptiveAutoMask = enabled) }
     }
 
-    fun stopAll() {
+    fun stopAll(context: Context? = null) {
         stopEngineLoopOnly()
+        context?.let { restoreBaselineVolume(it) }
+        baselineMediaVolume = null
+        appliedBoostSteps = 0
         _state.update {
             it.copy(
                 mode = AudioControlMode.OFF,
@@ -170,10 +220,47 @@ object AiAudioEngine {
                 isServiceActive = false,
                 isPausedForCall = false,
                 isSimulatedFeed = false,
+                adaptiveVolBoostSteps = 0,
                 reductionEstimatePercent = 0,
                 spectrumBars = List(20) { 0.10f },
                 statusMessage = "AI Noise Control paused"
             )
+        }
+    }
+
+    private fun restoreBaselineVolume(context: Context) {
+        val base = baselineMediaVolume ?: return
+        if (appliedBoostSteps == 0) return
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, base, 0)
+        } catch (_: Throwable) {
+        }
+        appliedBoostSteps = 0
+    }
+
+    private fun applyAdaptiveMediaVolume(context: Context, estDbSpl: Float) {
+        val snap = _state.value
+        if (!snap.adaptiveVolumeEnabled || snap.mode != AudioControlMode.AI_ANC) return
+        val base = baselineMediaVolume ?: return
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (!am.isMusicActive) return
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val safeCap = (maxVol * 0.85f).roundToInt().coerceAtLeast(base)
+            val desiredBoost = when {
+                estDbSpl >= 76f -> 2
+                estDbSpl >= 62f -> 1
+                estDbSpl <= 50f -> 0
+                else -> appliedBoostSteps
+            }
+            if (desiredBoost != appliedBoostSteps) {
+                val target = (base + desiredBoost).coerceIn(0, safeCap)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                appliedBoostSteps = desiredBoost
+                _state.update { it.copy(adaptiveVolBoostSteps = desiredBoost) }
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -282,14 +369,20 @@ object AiAudioEngine {
             (0.5 * (1.0 - cos(2.0 * PI * i / (fftSize - 1)))).toFloat()
         }
 
-        // Filter state for Voice Focus (high-pass ~260Hz)
+        // Filter states for Transparency Mode (Voice Focus HPF + Hiss Cut LPF + smooth Noise Gate)
         var prevIn = 0f
         var hpOut = 0f
+        var transLp = 0f
+        var gateGain = 0f
 
-        // Shaped noise synthesizer states (deep brown + pink + gentle wind roll-off)
-        var brownState = 0f
-        var b0 = 0f; var b1 = 0f; var b2 = 0f
-        var smoothLowPass = 0f
+        // Smooth Warm Hum harmonic phase (zero static / zero air hiss)
+        var humPhase = 0.0
+
+        // 3-stage deeply low-passed brown state for Soft Blanket (<220 Hz, no hiss)
+        var brownRaw = 0f
+        var lp1 = 0f
+        var lp2 = 0f
+        var lp3 = 0f
         var frameCount = 0
 
         try {
@@ -317,9 +410,11 @@ object AiAudioEngine {
                         it.copy(
                             isPausedForCall = false,
                             statusMessage = if (mode == AudioControlMode.TRANSPARENCY) {
-                                "Live FFT Transparency resumed"
+                                "Hiss-gated Transparency resumed"
+                            } else if (snap.maskSoundType == MaskSoundType.SILENT) {
+                                "Silent AI Monitor resumed — zero air noise"
                             } else {
-                                "Always-on AI Noise Control resumed"
+                                "AI Noise Control resumed"
                             }
                         )
                     }
@@ -339,76 +434,86 @@ object AiAudioEngine {
                         fftReal[i] = x * hannWindow[i]
                         fftImag[i] = 0f
                     }
+                }
 
-                    if (mode == AudioControlMode.TRANSPARENCY) {
+                val frameRms = sqrt(sumSq / read).toFloat().coerceAtLeast(1e-5f)
+                val frameDb = (20f * log10(frameRms) + 96f).coerceIn(24f, 102f)
+
+                var wroteAudio = false
+                if (mode == AudioControlMode.TRANSPARENCY) {
+                    val gateOpen = !snap.noiseGateEnabled || frameDb >= (rollingNoiseFloorDb + 5f)
+                    val targetGate = if (gateOpen) 1f else 0f
+                    for (i in 0 until read) {
+                        val x = inputBuf[i] / 32768f
+                        gateGain += (targetGate - gateGain) * (if (gateOpen) 0.008f else 0.0012f)
                         var processed = x
                         if (snap.voiceFocusEnabled) {
+                            // High-pass ~260Hz to cut low wind/rumble
                             hpOut = 0.87f * (hpOut + x - prevIn)
                             prevIn = x
-                            processed = hpOut * 1.18f
+                            processed = hpOut
                         }
-                        outputBuf[i] = (processed * snap.ambientGain * 32767f)
-                            .toInt()
-                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                            .toShort()
-                    } else {
-                        // Adaptive spectral-matched anti-distraction shield
-                        val white = Random.nextFloat() * 2f - 1f
-                        brownState = (brownState + 0.028f * white).coerceIn(-1f, 1f)
-                        b0 = 0.997f * b0 + white * 0.029f
-                        b1 = 0.985f * b1 + white * 0.032f
-                        b2 = 0.950f * b2 + white * 0.048f
-                        val pink = (b0 + b1 + b2 + white * 0.07f).coerceIn(-1f, 1f)
-
-                        val profile = snap.ancProfile
-                        val effectiveEnv = when (profile) {
-                            AncProfile.AUTO_AI -> snap.environment
-                            AncProfile.COMMUTE -> NoiseEnvironment.TRAFFIC
-                            AncProfile.OFFICE -> NoiseEnvironment.OFFICE
-                            AncProfile.WIND -> NoiseEnvironment.WIND
-                            AncProfile.DEEP_FOCUS -> NoiseEnvironment.TRAFFIC
-                        }
-
-                        // Shape spectral balance to match the dominant noise profile
-                        val shaped = when (effectiveEnv) {
-                            NoiseEnvironment.TRAFFIC -> brownState * 0.88f + pink * 0.12f
-                            NoiseEnvironment.OFFICE -> pink * 0.78f + brownState * 0.22f
-                            NoiseEnvironment.WIND -> {
-                                // Smooth low-mid blanket to soften gust buffeting
-                                smoothLowPass = smoothLowPass * 0.78f + brownState * 0.22f
-                                smoothLowPass * 0.75f + pink * 0.25f
-                            }
-                            NoiseEnvironment.CROWD -> pink * 0.68f + brownState * 0.32f
-                            NoiseEnvironment.QUIET -> brownState * 0.94f + pink * 0.06f
-                        }
-
-                        // Fast attack (~150ms) when noise spikes, slow release (~1.2s) when calming
-                        val targetMask = if (snap.adaptiveAutoMask && profile == AncProfile.AUTO_AI) {
-                            snap.environment.recommendedMask * 0.68f + snap.maskingIntensity * 0.32f
-                        } else if (profile != AncProfile.AUTO_AI) {
-                            profile.baseDepth * 0.60f + snap.maskingIntensity * 0.40f
-                        } else {
-                            snap.maskingIntensity
-                        }
-
-                        val isSpike = snap.spikeProtectionEnabled && targetMask > smoothMaskGain
-                        val alpha = if (isSpike) 0.00055f else 0.00010f
-                        smoothMaskGain += (targetMask - smoothMaskGain) * alpha
-
-                        outputBuf[i] = (shaped * smoothMaskGain * 5600f)
+                        // Gentle low-pass (~3.8kHz) removes harsh mic preamp hiss/air sound
+                        transLp = transLp * 0.42f + processed * 0.58f
+                        outputBuf[i] = (transLp * gateGain * snap.ambientGain * 32767f)
                             .toInt()
                             .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                             .toShort()
                     }
+                    wroteAudio = true
+                } else if (snap.maskSoundType == MaskSoundType.SILENT) {
+                    // PURE SILENCE: ZERO artificial air/hiss noise played into earbuds!
+                    smoothMaskGain = 0f
+                    wroteAudio = false
+                } else {
+                    val profile = snap.ancProfile
+                    val targetMask = if (snap.adaptiveAutoMask && profile == AncProfile.AUTO_AI) {
+                        snap.environment.recommendedMask * 0.65f + snap.maskingIntensity * 0.35f
+                    } else if (profile != AncProfile.AUTO_AI) {
+                        profile.baseDepth * 0.55f + snap.maskingIntensity * 0.45f
+                    } else {
+                        snap.maskingIntensity
+                    }
+
+                    for (i in 0 until read) {
+                        val isSpike = snap.spikeProtectionEnabled && targetMask > smoothMaskGain
+                        val alpha = if (isSpike) 0.00045f else 0.00010f
+                        smoothMaskGain += (targetMask - smoothMaskGain) * alpha
+
+                        val sampleFloat = if (snap.maskSoundType == MaskSoundType.WARM_HUM) {
+                            // Smooth low harmonic drone (55 Hz + 110 Hz + 165 Hz) — zero hiss/air noise
+                            humPhase += 2.0 * PI * 55.0 / sampleRate
+                            if (humPhase > 2.0 * PI * 1000.0) humPhase -= 2.0 * PI * 1000.0
+                            val breath = 0.78f + 0.22f * sin(humPhase * 0.006).toFloat()
+                            val drone = (
+                                sin(humPhase).toFloat() * 0.58f +
+                                sin(humPhase * 2.0).toFloat() * 0.30f +
+                                sin(humPhase * 3.0).toFloat() * 0.12f
+                            ) * breath
+                            drone * smoothMaskGain * 2800f
+                        } else {
+                            // Ultra-low-passed Soft Blanket (<220 Hz, 3 cascaded low-pass filters — no hiss)
+                            val white = Random.nextFloat() * 2f - 1f
+                            brownRaw = (brownRaw + 0.018f * white).coerceIn(-1f, 1f)
+                            lp1 = lp1 * 0.90f + brownRaw * 0.10f
+                            lp2 = lp2 * 0.88f + lp1 * 0.12f
+                            lp3 = lp3 * 0.85f + lp2 * 0.15f
+                            lp3 * smoothMaskGain * 4200f
+                        }
+                        outputBuf[i] = sampleFloat.toInt()
+                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            .toShort()
+                    }
+                    wroteAudio = true
                 }
 
-                audioTrack.write(outputBuf, 0, read)
+                if (wroteAudio) {
+                    audioTrack.write(outputBuf, 0, read)
+                }
 
                 frameCount++
                 if (frameCount % 3 == 0) {
-                    val rms = sqrt(sumSq / read).toFloat().coerceAtLeast(1e-5f)
-                    val dbFs = 20f * log10(rms)
-                    val estDbSpl = (dbFs + 96f).coerceIn(24f, 102f)
+                    val estDbSpl = frameDb
 
                     // Update minimum-statistics noise floor slowly upward, quickly downward
                     rollingNoiseFloorDb = if (estDbSpl < rollingNoiseFloorDb) {
@@ -441,10 +546,15 @@ object AiAudioEngine {
                     )
 
                     val bars = buildFftBars(fftReal, fftImag, estDbSpl)
-                    val estReduction = if (mode == AudioControlMode.AI_ANC) {
-                        (18 + smoothMaskGain * 54f).roundToInt().coerceIn(0, 76)
-                    } else {
-                        0
+                    val estReduction = when {
+                        mode != AudioControlMode.AI_ANC -> 0
+                        snap.maskSoundType == MaskSoundType.SILENT -> 0
+                        else -> (14 + smoothMaskGain * 46f).roundToInt().coerceIn(0, 62)
+                    }
+
+                    // Gently nudge music volume in loud surroundings (~every 1.5s)
+                    if (frameCount % 15 == 0) {
+                        applyAdaptiveMediaVolume(context, estDbSpl)
                     }
 
                     _state.update {
@@ -460,6 +570,7 @@ object AiAudioEngine {
                             spectrumBars = bars,
                             maskingIntensity = if (
                                 mode == AudioControlMode.AI_ANC &&
+                                it.maskSoundType != MaskSoundType.SILENT &&
                                 it.adaptiveAutoMask &&
                                 it.ancProfile == AncProfile.AUTO_AI
                             ) {

@@ -295,8 +295,13 @@ fun HomeScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     if (aiState.isServiceActive && aiState.mode != AudioControlMode.OFF) {
+                        val badgeLabel = when {
+                            aiState.mode == AudioControlMode.TRANSPARENCY -> "● Always-On • Hiss Gate"
+                            aiState.maskSoundType == com.budsync.ai.model.MaskSoundType.SILENT -> "● Always-On • Silent"
+                            else -> "● Always-On • ${aiState.maskSoundType.label}"
+                        }
                         Text(
-                            text = "● Always-On • ${aiState.reductionEstimatePercent}% shield",
+                            text = badgeLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = AccentEmerald,
                             fontWeight = FontWeight.SemiBold

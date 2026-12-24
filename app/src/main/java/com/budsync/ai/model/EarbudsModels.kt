@@ -15,19 +15,25 @@ enum class AudioControlMode(val label: String, val subtitle: String) {
 }
 
 enum class NoiseEnvironment(val label: String, val suggestion: String, val recommendedMask: Float) {
-    QUIET("Quiet Room", "Low background noise detected. Light comfort shield.", 0.12f),
-    OFFICE("Office / Voice", "Speech band active. Vocal-shaped pink mask applied.", 0.46f),
-    TRAFFIC("Traffic / Commute", "Sub-bass engine rumble. Deep brown shield boosted.", 0.72f),
-    WIND("Wind / Outdoor", "Buffeting low/high air noise. High-pass + smooth mask.", 0.64f),
-    CROWD("Loud Crowd", "High multi-band energy. Strong adaptive shield active.", 0.88f)
+    QUIET("Quiet Room", "Low background noise detected. Zero hiss needed.", 0.0f),
+    OFFICE("Office / Voice", "Speech frequencies active. Smart volume ready.", 0.28f),
+    TRAFFIC("Traffic / Commute", "Sub-bass engine rumble detected.", 0.45f),
+    WIND("Wind / Outdoor", "Buffeting air noise detected. Hiss cut recommended.", 0.35f),
+    CROWD("Loud Crowd", "High multi-band noise. Volume assist active.", 0.55f)
+}
+
+enum class MaskSoundType(val label: String, val description: String) {
+    SILENT("Silent (No Air Noise)", "Zero added sound • AI monitor & auto-volume only"),
+    WARM_HUM("Warm Hum", "Smooth low harmonic drone (no static/air hiss)"),
+    SOFT_BLANKET("Soft Blanket", "Deeply filtered warm rumble (<220 Hz, no hiss)")
 }
 
 enum class AncProfile(val label: String, val description: String, val baseDepth: Float) {
-    AUTO_AI("Auto AI", "Continuously adapts via live FFT analysis", 0.50f),
-    COMMUTE("Commute", "Heavy sub-bass & engine rumble focus", 0.78f),
-    OFFICE("Office", "Masks nearby voices & keyboard chatter", 0.54f),
-    WIND("Wind", "Softens outdoor air & gust spikes", 0.64f),
-    DEEP_FOCUS("Deep Focus", "Consistent warm brown noise blanket", 0.86f)
+    AUTO_AI("Auto AI", "Continuously adapts via live FFT analysis", 0.35f),
+    COMMUTE("Commute", "Tunes detection for traffic & engine rumble", 0.50f),
+    OFFICE("Office", "Monitors nearby voices & office chatter", 0.38f),
+    WIND("Wind", "Cuts outdoor wind hiss & gust spikes", 0.40f),
+    DEEP_FOCUS("Deep Focus", "Consistent calm focus monitoring", 0.58f)
 }
 
 enum class FindSide(val label: String) {
@@ -75,17 +81,21 @@ enum class EqPreset(val label: String, val bandsDb: List<Float>, val bassBoost: 
 data class AiAudioState(
     val mode: AudioControlMode = AudioControlMode.OFF,
     val ancProfile: AncProfile = AncProfile.AUTO_AI,
+    val maskSoundType: MaskSoundType = MaskSoundType.SILENT,
     val isEngineRunning: Boolean = false,
     val isAlwaysOnEnabled: Boolean = true,
     val isServiceActive: Boolean = false,
     val isPausedForCall: Boolean = false,
     val autoPauseOnCalls: Boolean = true,
     val spikeProtectionEnabled: Boolean = true,
+    val adaptiveVolumeEnabled: Boolean = true,
+    val noiseGateEnabled: Boolean = true,
     val isSimulatedFeed: Boolean = false,
-    val ambientGain: Float = 1.15f,         // 0.2f .. 2.0f
-    val maskingIntensity: Float = 0.50f,    // 0.0f .. 1.0f
+    val ambientGain: Float = 0.85f,         // 0.2f .. 1.8f (lower default cuts hiss)
+    val maskingIntensity: Float = 0.32f,    // 0.0f .. 1.0f (used only if user enables sound)
     val voiceFocusEnabled: Boolean = true,
     val adaptiveAutoMask: Boolean = true,
+    val adaptiveVolBoostSteps: Int = 0,
     val ambientDb: Float = 38f,
     val noiseFloorDb: Float = 32f,
     val reductionEstimatePercent: Int = 0,
@@ -95,7 +105,7 @@ data class AiAudioState(
     val highFreqEnergy: Float = 0.1f,
     val environment: NoiseEnvironment = NoiseEnvironment.QUIET,
     val spectrumBars: List<Float> = List(20) { 0.12f },
-    val statusMessage: String = "Select Transparency or AI Noise Control to begin"
+    val statusMessage: String = "Select AI Noise Control (Silent) or Transparency"
 )
 
 data class MediaState(
