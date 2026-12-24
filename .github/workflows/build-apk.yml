@@ -1,0 +1,60 @@
+name: Build BudSync AI APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare APK for download
+        run: cp app/build/outputs/apk/debug/app-debug.apk BudSyncAI-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BudSyncAI-debug-apk
+          path: BudSyncAI-debug.apk
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest BudSyncAI-debug.apk --clobber
+          else
+            cat <<'EOF' > release-notes.md
+          Tap **BudSyncAI-debug.apk** below on your Android phone to download and install.
+
+          ### Features
+          - Battery & Bluetooth connection dashboard + animated popup card
+          - **Dual Play:** Play two different songs in Left & Right earbuds independently (+ built-in split test melodies)
+          - **AI Sound Studio:** Software Transparency Mode (mic pass-through) & AI Adaptive Noise Control
+          - **Equalizer:** 5-band EQ, curve preview, presets, Bass Boost & 3D Virtualizer
+          - **Find My Earbuds:** Radar pulse & L/Both/R stereo locating chime
+          EOF
+            gh release create latest BudSyncAI-debug.apk --title "BudSync AI v1.0.0 (Debug APK)" --notes-file release-notes.md
+          fi
