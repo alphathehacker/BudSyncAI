@@ -100,6 +100,23 @@ private fun BudSyncApp(viewModel: BudSyncViewModel = viewModel()) {
         if (uri != null) viewModel.loadDualTrack(isLeft = false, uri = uri)
     }
 
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    val startAiModeWithNotifCheck: (com.budsync.ai.model.AudioControlMode) -> Unit = { mode ->
+        if (mode != com.budsync.ai.model.AudioControlMode.OFF &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        viewModel.setAudioMode(mode)
+    }
+
     val requestBluetoothPermissions = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             btPermissionsLauncher.launch(
@@ -165,7 +182,7 @@ private fun BudSyncApp(viewModel: BudSyncViewModel = viewModel()) {
                         onEnableDemo = { viewModel.enableDemoMode() },
                         onDisableDemo = { viewModel.disableDemoMode() },
                         onShowPopup = { viewModel.showConnectionPopup() },
-                        onSelectMode = { viewModel.setAudioMode(it) },
+                        onSelectMode = startAiModeWithNotifCheck,
                         onVolumeChange = { viewModel.setVolume(it) },
                         onToggleMute = { viewModel.toggleMute() },
                         onPrev = { viewModel.previousTrack() },
@@ -186,7 +203,11 @@ private fun BudSyncApp(viewModel: BudSyncViewModel = viewModel()) {
                         onRequestMicPermission = {
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         },
-                        onSelectMode = { viewModel.setAudioMode(it) },
+                        onSelectMode = startAiModeWithNotifCheck,
+                        onSelectProfile = { viewModel.setAncProfile(it) },
+                        onAlwaysOnChange = { viewModel.setAlwaysOnEnabled(it) },
+                        onAutoPauseCallsChange = { viewModel.setAutoPauseOnCalls(it) },
+                        onSpikeProtectionChange = { viewModel.setSpikeProtection(it) },
                         onAmbientGainChange = { viewModel.setAmbientGain(it) },
                         onMaskingIntensityChange = { viewModel.setMaskingIntensity(it) },
                         onVoiceFocusChange = { viewModel.setVoiceFocus(it) },

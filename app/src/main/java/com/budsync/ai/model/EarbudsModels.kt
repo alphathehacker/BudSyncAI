@@ -15,10 +15,19 @@ enum class AudioControlMode(val label: String, val subtitle: String) {
 }
 
 enum class NoiseEnvironment(val label: String, val suggestion: String, val recommendedMask: Float) {
-    QUIET("Quiet Room", "Low background noise detected. Light comfort mode.", 0.12f),
-    OFFICE("Office / Voice", "Speech frequencies active. Pink masking applied.", 0.42f),
-    TRAFFIC("Traffic / Commute", "Low-frequency rumble detected. Deep brown mask boosted.", 0.68f),
-    CROWD("Loud Crowd", "High ambient energy. Strong adaptive masking active.", 0.85f)
+    QUIET("Quiet Room", "Low background noise detected. Light comfort shield.", 0.12f),
+    OFFICE("Office / Voice", "Speech band active. Vocal-shaped pink mask applied.", 0.46f),
+    TRAFFIC("Traffic / Commute", "Sub-bass engine rumble. Deep brown shield boosted.", 0.72f),
+    WIND("Wind / Outdoor", "Buffeting low/high air noise. High-pass + smooth mask.", 0.64f),
+    CROWD("Loud Crowd", "High multi-band energy. Strong adaptive shield active.", 0.88f)
+}
+
+enum class AncProfile(val label: String, val description: String, val baseDepth: Float) {
+    AUTO_AI("Auto AI", "Continuously adapts via live FFT analysis", 0.50f),
+    COMMUTE("Commute", "Heavy sub-bass & engine rumble focus", 0.78f),
+    OFFICE("Office", "Masks nearby voices & keyboard chatter", 0.54f),
+    WIND("Wind", "Softens outdoor air & gust spikes", 0.64f),
+    DEEP_FOCUS("Deep Focus", "Consistent warm brown noise blanket", 0.86f)
 }
 
 enum class FindSide(val label: String) {
@@ -65,13 +74,22 @@ enum class EqPreset(val label: String, val bandsDb: List<Float>, val bassBoost: 
 
 data class AiAudioState(
     val mode: AudioControlMode = AudioControlMode.OFF,
+    val ancProfile: AncProfile = AncProfile.AUTO_AI,
     val isEngineRunning: Boolean = false,
+    val isAlwaysOnEnabled: Boolean = true,
+    val isServiceActive: Boolean = false,
+    val isPausedForCall: Boolean = false,
+    val autoPauseOnCalls: Boolean = true,
+    val spikeProtectionEnabled: Boolean = true,
     val isSimulatedFeed: Boolean = false,
     val ambientGain: Float = 1.15f,         // 0.2f .. 2.0f
     val maskingIntensity: Float = 0.50f,    // 0.0f .. 1.0f
     val voiceFocusEnabled: Boolean = true,
     val adaptiveAutoMask: Boolean = true,
     val ambientDb: Float = 38f,
+    val noiseFloorDb: Float = 32f,
+    val reductionEstimatePercent: Int = 0,
+    val aiConfidencePercent: Int = 88,
     val lowFreqEnergy: Float = 0.2f,
     val midFreqEnergy: Float = 0.15f,
     val highFreqEnergy: Float = 0.1f,

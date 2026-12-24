@@ -9,6 +9,7 @@ import com.budsync.ai.audio.DualAudioManager
 import com.budsync.ai.audio.SoundControlManager
 import com.budsync.ai.bluetooth.BluetoothEarbudsManager
 import com.budsync.ai.model.AiAudioState
+import com.budsync.ai.model.AncProfile
 import com.budsync.ai.model.AppTab
 import com.budsync.ai.model.AudioControlMode
 import com.budsync.ai.model.DualPlayState
@@ -18,15 +19,16 @@ import com.budsync.ai.model.EqualizerState
 import com.budsync.ai.model.FindBudsState
 import com.budsync.ai.model.FindSide
 import com.budsync.ai.model.MediaState
+import com.budsync.ai.service.AiNoiseService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 class BudSyncViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val appContext = application.applicationContext
     private val bluetoothManager = BluetoothEarbudsManager(application)
     private val soundManager = SoundControlManager(application, viewModelScope)
-    private val aiAudioEngine = AiAudioEngine(application, viewModelScope)
     private val dualAudioManager = DualAudioManager(application, viewModelScope)
 
     private val _selectedTab = MutableStateFlow(AppTab.HOME)
@@ -36,7 +38,7 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
     val mediaState: StateFlow<MediaState> = soundManager.mediaState
     val eqState: StateFlow<EqualizerState> = soundManager.eqState
     val findState: StateFlow<FindBudsState> = soundManager.findState
-    val aiAudioState: StateFlow<AiAudioState> = aiAudioEngine.state
+    val aiAudioState: StateFlow<AiAudioState> = AiAudioEngine.state
     val dualPlayState: StateFlow<DualPlayState> = dualAudioManager.state
 
     init {
@@ -49,10 +51,14 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
 
     fun onPermissionsUpdated() {
         bluetoothManager.refreshDevices(triggerPopupOnNewConnection = false)
-        // Restart AI engine if currently active so it switches from preview to live mic
-        val currentMode = aiAudioState.value.mode
-        if (currentMode != AudioControlMode.OFF && aiAudioEngine.hasMicPermission()) {
-            aiAudioEngine.setMode(currentMode)
+        // Restart AI engine if active so it seamlessly switches from preview to live FFT mic
+        val current = aiAudioState.value
+        if (current.mode != AudioControlMode.OFF && AiAudioEngine.hasMicPermission(appContext)) {
+            if (current.isAlwaysOnEnabled) {
+                AiNoiseService.start(appContext, current.mode)
+            } else {
+                AiAudioEngine.startMode(appContext, current.mode)
+            }
         }
     }
 
@@ -67,17 +73,43 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
     fun dismissConnectionPopup() = bluetoothManager.dismissConnectionPopup()
 
     fun setAudioMode(mode: AudioControlMode) {
-        if (mode != AudioControlMode.OFF && findState.value.isPlaying) {
+        if (mode == AudioControlMode.OFF) {
+            AiNoiseService.stop(appContext)
+            AiAudioEngine.stopAll()
+            return
+        }
+        if (findState.value.isPlaying) {
             soundManager.stopFindChime()
         }
-        aiAudioEngine.setMode(mode)
+        if (aiAudioState.value.isAlwaysOnEnabled) {
+            AiNoiseService.start(appContext, mode)
+        } else {
+            AiNoiseService.stop(appContext)
+            AiAudioEngine.startMode(appContext, mode)
+        }
     }
 
-    fun hasMicPermission(): Boolean = aiAudioEngine.hasMicPermission()
-    fun setAmbientGain(gain: Float) = aiAudioEngine.setAmbientGain(gain)
-    fun setMaskingIntensity(intensity: Float) = aiAudioEngine.setMaskingIntensity(intensity)
-    fun setVoiceFocus(enabled: Boolean) = aiAudioEngine.setVoiceFocus(enabled)
-    fun setAdaptiveAutoMask(enabled: Boolean) = aiAudioEngine.setAdaptiveAutoMask(enabled)
+    fun setAlwaysOnEnabled(enabled: Boolean) {
+        AiAudioEngine.setAlwaysOnEnabled(enabled)
+        val currentMode = aiAudioState.value.mode
+        if (currentMode != AudioControlMode.OFF) {
+            if (enabled) {
+                AiNoiseService.start(appContext, currentMode)
+            } else {
+                AiNoiseService.stop(appContext)
+                AiAudioEngine.startMode(appContext, currentMode)
+            }
+        }
+    }
+
+    fun hasMicPermission(): Boolean = AiAudioEngine.hasMicPermission(appContext)
+    fun setAncProfile(profile: AncProfile) = AiAudioEngine.setAncProfile(profile)
+    fun setAutoPauseOnCalls(enabled: Boolean) = AiAudioEngine.setAutoPauseOnCalls(enabled)
+    fun setSpikeProtection(enabled: Boolean) = AiAudioEngine.setSpikeProtection(enabled)
+    fun setAmbientGain(gain: Float) = AiAudioEngine.setAmbientGain(gain)
+    fun setMaskingIntensity(intensity: Float) = AiAudioEngine.setMaskingIntensity(intensity)
+    fun setVoiceFocus(enabled: Boolean) = AiAudioEngine.setVoiceFocus(enabled)
+    fun setAdaptiveAutoMask(enabled: Boolean) = AiAudioEngine.setAdaptiveAutoMask(enabled)
 
     fun setVolume(fraction: Float) = soundManager.setVolumeFraction(fraction)
     fun toggleMute() = soundManager.toggleMute()
@@ -95,7 +127,8 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
     fun toggleFindChime() {
         if (!findState.value.isPlaying) {
             if (aiAudioState.value.mode != AudioControlMode.OFF) {
-                aiAudioEngine.setMode(AudioControlMode.OFF)
+                AiNoiseService.stop(appContext)
+                AiAudioEngine.stopAll()
             }
             dualAudioManager.pauseAll()
         }
@@ -125,7 +158,10 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
         super.onCleared()
         bluetoothManager.stop()
         soundManager.release()
-        aiAudioEngine.release()
         dualAudioManager.release()
+        // Keep AiAudioEngine alive if the always-on foreground service is running!
+        if (!aiAudioState.value.isServiceActive) {
+            AiAudioEngine.stopAll()
+        }
     }
 }

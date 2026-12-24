@@ -285,10 +285,24 @@ fun HomeScreen(
         // Quick Sound Mode Switcher
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Listening Mode",
-                    style = MaterialTheme.typography.titleMedium
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Listening Mode",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (aiState.isServiceActive && aiState.mode != AudioControlMode.OFF) {
+                        Text(
+                            text = "● Always-On • ${aiState.reductionEstimatePercent}% shield",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentEmerald,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)

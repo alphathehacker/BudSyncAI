@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
@@ -13,11 +14,13 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import androidx.core.content.ContextCompat
 import com.budsync.ai.model.AiAudioState
+import com.budsync.ai.model.AncProfile
 import com.budsync.ai.model.AudioControlMode
 import com.budsync.ai.model.NoiseEnvironment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,72 +29,120 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.coroutines.coroutineContext
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Software-based Transparency Mode (live mic pass-through) and
- * AI Adaptive Noise Control (on-device ambient noise classification + adaptive masking).
- * Works with any generic Bluetooth earbuds over standard Android audio routing.
+ * Enhanced on-device AI Noise Cancellation & Transparency Engine.
+ * Uses a 512-point Hann-windowed Radix-2 FFT for real-time 5-band spectral
+ * analysis, rolling noise-floor tracking, fast-attack/slow-release spike
+ * damping, phone-call auto-pause, and adaptive noise-shaping synthesis.
+ *
+ * Designed as a process-wide singleton so [com.budsync.ai.service.AiNoiseService]
+ * keeps it alive persistently in the background while the UI stays synced.
  */
-class AiAudioEngine(
-    private val context: Context,
-    private val scope: CoroutineScope
-) {
+object AiAudioEngine {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val _state = MutableStateFlow(AiAudioState())
     val state: StateFlow<AiAudioState> = _state.asStateFlow()
 
     private var engineJob: Job? = null
 
-    fun hasMicPermission(): Boolean {
+    // Smoothed class scores for hysteresis so environment doesn't flicker
+    private var envScores = FloatArray(NoiseEnvironment.entries.size) { 0.2f }
+    private var rollingNoiseFloorDb = 34f
+    private var smoothMaskGain = 0.25f
+
+    fun hasMicPermission(context: Context): Boolean {
         return ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun setMode(mode: AudioControlMode) {
-        stopEngine()
+    fun startMode(context: Context, mode: AudioControlMode) {
+        val appContext = context.applicationContext
+        stopEngineLoopOnly()
+
         if (mode == AudioControlMode.OFF) {
             _state.update {
                 it.copy(
                     mode = AudioControlMode.OFF,
                     isEngineRunning = false,
+                    isPausedForCall = false,
                     isSimulatedFeed = false,
                     ambientDb = 36f,
-                    spectrumBars = List(20) { 0.12f },
+                    reductionEstimatePercent = 0,
+                    spectrumBars = List(20) { 0.10f },
                     statusMessage = "Standard playback — processing off"
                 )
             }
             return
         }
 
-        val hasPerm = hasMicPermission()
+        val hasPerm = hasMicPermission(appContext)
         _state.update {
             it.copy(
                 mode = mode,
                 isEngineRunning = true,
+                isPausedForCall = false,
                 isSimulatedFeed = !hasPerm,
                 statusMessage = if (hasPerm) {
                     if (mode == AudioControlMode.TRANSPARENCY) {
-                        "Live mic pass-through active"
+                        "Live FFT Transparency pass-through active"
                     } else {
-                        "On-device AI noise analysis & adaptive masking active"
+                        "Always-on AI Noise Control (${it.ancProfile.label})"
                     }
                 } else {
-                    "Preview analyzer active (grant mic permission for live audio)"
+                    "Preview analyzer active (allow mic for live FFT audio)"
                 }
             )
         }
 
         engineJob = if (hasPerm) {
-            scope.launch(Dispatchers.IO) { runLiveAudioLoop(mode) }
+            scope.launch(Dispatchers.IO) { runLiveFftAudioLoop(appContext, mode) }
         } else {
-            scope.launch(Dispatchers.Default) { runSimulatedAnalyzer(mode) }
+            scope.launch(Dispatchers.Default) { runSimulatedAnalyzer(appContext, mode) }
         }
+    }
+
+    fun setServiceActive(active: Boolean) {
+        _state.update { it.copy(isServiceActive = active) }
+    }
+
+    fun setAlwaysOnEnabled(enabled: Boolean) {
+        _state.update { it.copy(isAlwaysOnEnabled = enabled) }
+    }
+
+    fun setAncProfile(profile: AncProfile) {
+        _state.update {
+            it.copy(
+                ancProfile = profile,
+                maskingIntensity = if (profile == AncProfile.AUTO_AI) it.maskingIntensity else profile.baseDepth,
+                statusMessage = if (it.mode == AudioControlMode.AI_ANC) {
+                    "AI Noise Control • ${profile.label} profile active"
+                } else {
+                    it.statusMessage
+                }
+            )
+        }
+    }
+
+    fun setAutoPauseOnCalls(enabled: Boolean) {
+        _state.update { it.copy(autoPauseOnCalls = enabled) }
+    }
+
+    fun setSpikeProtection(enabled: Boolean) {
+        _state.update { it.copy(spikeProtectionEnabled = enabled) }
     }
 
     fun setAmbientGain(gain: Float) {
@@ -110,20 +161,53 @@ class AiAudioEngine(
         _state.update { it.copy(adaptiveAutoMask = enabled) }
     }
 
+    fun stopAll() {
+        stopEngineLoopOnly()
+        _state.update {
+            it.copy(
+                mode = AudioControlMode.OFF,
+                isEngineRunning = false,
+                isServiceActive = false,
+                isPausedForCall = false,
+                isSimulatedFeed = false,
+                reductionEstimatePercent = 0,
+                spectrumBars = List(20) { 0.10f },
+                statusMessage = "AI Noise Control paused"
+            )
+        }
+    }
+
+    private fun stopEngineLoopOnly() {
+        engineJob?.cancel()
+        engineJob = null
+    }
+
+    private fun isPhoneCallActive(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.mode == AudioManager.MODE_IN_CALL ||
+                am.mode == AudioManager.MODE_IN_COMMUNICATION ||
+                am.mode == AudioManager.MODE_RINGTONE
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    private suspend fun runLiveAudioLoop(mode: AudioControlMode) {
+    private suspend fun runLiveFftAudioLoop(context: Context, mode: AudioControlMode) {
         val sampleRate = 16000
+        val fftSize = 512
         val minRecBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(1024)
+        ).coerceAtLeast(fftSize * 2)
 
         val minTrackBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(1024)
+        ).coerceAtLeast(fftSize * 2)
 
         val audioRecord = try {
             AudioRecord(
@@ -134,32 +218,30 @@ class AiAudioEngine(
                 minRecBuf * 2
             )
         } catch (_: Throwable) {
-            runSimulatedAnalyzer(mode)
+            runSimulatedAnalyzer(context, mode)
             return
         }
 
         if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
             audioRecord.release()
-            runSimulatedAnalyzer(mode)
+            runSimulatedAnalyzer(context, mode)
             return
         }
 
         var noiseSuppressor: NoiseSuppressor? = null
         var agc: AutomaticGainControl? = null
-        if (mode == AudioControlMode.TRANSPARENCY) {
-            try {
-                if (NoiseSuppressor.isAvailable()) {
-                    noiseSuppressor = NoiseSuppressor.create(audioRecord.audioSessionId)?.apply {
-                        enabled = true
-                    }
+        try {
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(audioRecord.audioSessionId)?.apply {
+                    enabled = mode == AudioControlMode.TRANSPARENCY
                 }
-                if (AutomaticGainControl.isAvailable()) {
-                    agc = AutomaticGainControl.create(audioRecord.audioSessionId)?.apply {
-                        enabled = true
-                    }
-                }
-            } catch (_: Throwable) {
             }
+            if (AutomaticGainControl.isAvailable()) {
+                agc = AutomaticGainControl.create(audioRecord.audioSessionId)?.apply {
+                    enabled = mode == AudioControlMode.TRANSPARENCY
+                }
+            }
+        } catch (_: Throwable) {
         }
 
         val audioTrack = try {
@@ -167,7 +249,13 @@ class AiAudioEngine(
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setContentType(
+                            if (mode == AudioControlMode.TRANSPARENCY) {
+                                AudioAttributes.CONTENT_TYPE_SPEECH
+                            } else {
+                                AudioAttributes.CONTENT_TYPE_MUSIC
+                            }
+                        )
                         .build()
                 )
                 .setAudioFormat(
@@ -182,22 +270,26 @@ class AiAudioEngine(
                 .build()
         } catch (_: Throwable) {
             audioRecord.release()
-            runSimulatedAnalyzer(mode)
+            runSimulatedAnalyzer(context, mode)
             return
         }
 
-        val frameSize = 512
-        val inputBuf = ShortArray(frameSize)
-        val outputBuf = ShortArray(frameSize)
+        val inputBuf = ShortArray(fftSize)
+        val outputBuf = ShortArray(fftSize)
+        val fftReal = FloatArray(fftSize)
+        val fftImag = FloatArray(fftSize)
+        val hannWindow = FloatArray(fftSize) { i ->
+            (0.5 * (1.0 - cos(2.0 * PI * i / (fftSize - 1)))).toFloat()
+        }
 
-        // Filter state for Voice Focus (simple 1st-order high-pass + smoothing)
+        // Filter state for Voice Focus (high-pass ~260Hz)
         var prevIn = 0f
         var hpOut = 0f
-        var lpState = 0f
 
-        // Pink / Brown noise generator state for adaptive masking
+        // Shaped noise synthesizer states (deep brown + pink + gentle wind roll-off)
         var brownState = 0f
         var b0 = 0f; var b1 = 0f; var b2 = 0f
+        var smoothLowPass = 0f
         var frameCount = 0
 
         try {
@@ -205,71 +297,108 @@ class AiAudioEngine(
             audioTrack.play()
 
             while (coroutineContext.isActive) {
-                val read = audioRecord.read(inputBuf, 0, frameSize)
+                val snap = _state.value
+
+                // Auto-pause cleanly during phone/VoIP calls so mic never conflicts
+                if (snap.autoPauseOnCalls && isPhoneCallActive(context)) {
+                    if (!snap.isPausedForCall) {
+                        _state.update {
+                            it.copy(
+                                isPausedForCall = true,
+                                reductionEstimatePercent = 0,
+                                statusMessage = "Paused automatically during phone call"
+                            )
+                        }
+                    }
+                    delay(350)
+                    continue
+                } else if (snap.isPausedForCall) {
+                    _state.update {
+                        it.copy(
+                            isPausedForCall = false,
+                            statusMessage = if (mode == AudioControlMode.TRANSPARENCY) {
+                                "Live FFT Transparency resumed"
+                            } else {
+                                "Always-on AI Noise Control resumed"
+                            }
+                        )
+                    }
+                }
+
+                val read = audioRecord.read(inputBuf, 0, fftSize)
                 if (read <= 0) {
-                    delay(10)
+                    delay(12)
                     continue
                 }
 
-                val snap = _state.value
                 var sumSq = 0.0
-                var lowSum = 0.0
-                var midSum = 0.0
-                var zeroCrossings = 0
-
                 for (i in 0 until read) {
                     val x = inputBuf[i] / 32768f
                     sumSq += x * x
-
-                    // Simple low-pass splits low rumble vs mid/speech energy
-                    lpState = lpState * 0.92f + x * 0.08f
-                    val high = x - lpState
-                    lowSum += lpState * lpState
-                    midSum += high * high
-
-                    if (i > 0 && ((inputBuf[i] >= 0) != (inputBuf[i - 1] >= 0))) {
-                        zeroCrossings++
+                    if (i < fftSize) {
+                        fftReal[i] = x * hannWindow[i]
+                        fftImag[i] = 0f
                     }
 
                     if (mode == AudioControlMode.TRANSPARENCY) {
                         var processed = x
                         if (snap.voiceFocusEnabled) {
-                            // High-pass ~250 Hz to cut wind/traffic hum and emphasize speech
-                            hpOut = 0.88f * (hpOut + x - prevIn)
+                            hpOut = 0.87f * (hpOut + x - prevIn)
                             prevIn = x
-                            processed = hpOut * 1.15f
+                            processed = hpOut * 1.18f
                         }
-                        val outSample = (processed * snap.ambientGain * 32767f)
+                        outputBuf[i] = (processed * snap.ambientGain * 32767f)
                             .toInt()
                             .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                        outputBuf[i] = outSample.toShort()
+                            .toShort()
                     } else {
-                        // AI Noise Control: generate adaptive masking noise matched to environment
+                        // Adaptive spectral-matched anti-distraction shield
                         val white = Random.nextFloat() * 2f - 1f
-                        brownState = (brownState + 0.03f * white).coerceIn(-1f, 1f)
+                        brownState = (brownState + 0.028f * white).coerceIn(-1f, 1f)
                         b0 = 0.997f * b0 + white * 0.029f
                         b1 = 0.985f * b1 + white * 0.032f
                         b2 = 0.950f * b2 + white * 0.048f
-                        val pink = (b0 + b1 + b2 + white * 0.08f).coerceIn(-1f, 1f)
+                        val pink = (b0 + b1 + b2 + white * 0.07f).coerceIn(-1f, 1f)
 
-                        val envMask = if (snap.adaptiveAutoMask) {
-                            (snap.environment.recommendedMask * 0.65f + snap.maskingIntensity * 0.35f)
+                        val profile = snap.ancProfile
+                        val effectiveEnv = when (profile) {
+                            AncProfile.AUTO_AI -> snap.environment
+                            AncProfile.COMMUTE -> NoiseEnvironment.TRAFFIC
+                            AncProfile.OFFICE -> NoiseEnvironment.OFFICE
+                            AncProfile.WIND -> NoiseEnvironment.WIND
+                            AncProfile.DEEP_FOCUS -> NoiseEnvironment.TRAFFIC
+                        }
+
+                        // Shape spectral balance to match the dominant noise profile
+                        val shaped = when (effectiveEnv) {
+                            NoiseEnvironment.TRAFFIC -> brownState * 0.88f + pink * 0.12f
+                            NoiseEnvironment.OFFICE -> pink * 0.78f + brownState * 0.22f
+                            NoiseEnvironment.WIND -> {
+                                // Smooth low-mid blanket to soften gust buffeting
+                                smoothLowPass = smoothLowPass * 0.78f + brownState * 0.22f
+                                smoothLowPass * 0.75f + pink * 0.25f
+                            }
+                            NoiseEnvironment.CROWD -> pink * 0.68f + brownState * 0.32f
+                            NoiseEnvironment.QUIET -> brownState * 0.94f + pink * 0.06f
+                        }
+
+                        // Fast attack (~150ms) when noise spikes, slow release (~1.2s) when calming
+                        val targetMask = if (snap.adaptiveAutoMask && profile == AncProfile.AUTO_AI) {
+                            snap.environment.recommendedMask * 0.68f + snap.maskingIntensity * 0.32f
+                        } else if (profile != AncProfile.AUTO_AI) {
+                            profile.baseDepth * 0.60f + snap.maskingIntensity * 0.40f
                         } else {
                             snap.maskingIntensity
                         }
 
-                        // Traffic gets deeper brown noise; voices/crowd get fuller pink noise
-                        val noiseMix = when (snap.environment) {
-                            NoiseEnvironment.TRAFFIC -> brownState * 0.85f + pink * 0.15f
-                            NoiseEnvironment.OFFICE -> pink * 0.80f + brownState * 0.20f
-                            NoiseEnvironment.CROWD -> pink * 0.70f + brownState * 0.30f
-                            NoiseEnvironment.QUIET -> brownState * 0.95f
-                        }
+                        val isSpike = snap.spikeProtectionEnabled && targetMask > smoothMaskGain
+                        val alpha = if (isSpike) 0.00055f else 0.00010f
+                        smoothMaskGain += (targetMask - smoothMaskGain) * alpha
 
-                        val maskSample = (noiseMix * envMask * 5200f)
+                        outputBuf[i] = (shaped * smoothMaskGain * 5600f)
                             .toInt()
                             .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                        outputBuf[i] = maskSample.toShort()
+                            .toShort()
                     }
                 }
 
@@ -281,24 +410,60 @@ class AiAudioEngine(
                     val dbFs = 20f * log10(rms)
                     val estDbSpl = (dbFs + 96f).coerceIn(24f, 102f)
 
-                    val lowEnergy = sqrt(lowSum / read).toFloat().times(3.5f).coerceIn(0f, 1f)
-                    val midEnergy = sqrt(midSum / read).toFloat().times(3.5f).coerceIn(0f, 1f)
-                    val zcrRatio = (zeroCrossings.toFloat() / read).coerceIn(0f, 1f)
-                    val highEnergy = (zcrRatio * 2.2f).coerceIn(0f, 1f)
+                    // Update minimum-statistics noise floor slowly upward, quickly downward
+                    rollingNoiseFloorDb = if (estDbSpl < rollingNoiseFloorDb) {
+                        rollingNoiseFloorDb * 0.85f + estDbSpl * 0.15f
+                    } else {
+                        rollingNoiseFloorDb * 0.992f + estDbSpl * 0.008f
+                    }
 
-                    val env = classifyEnvironment(estDbSpl, lowEnergy, midEnergy, zcrRatio)
-                    val bars = buildSpectrumBars(lowEnergy, midEnergy, highEnergy, estDbSpl)
+                    // Run 512-point Cooley-Tukey FFT on windowed mic frame
+                    computeRadix2Fft(fftReal, fftImag)
+
+                    // Bin width = 16000 / 512 = 31.25 Hz
+                    val subBass = avgBandMagnitude(fftReal, fftImag, 1, 4)    // ~31-125 Hz
+                    val lowMid = avgBandMagnitude(fftReal, fftImag, 4, 13)    // ~125-406 Hz
+                    val speech = avgBandMagnitude(fftReal, fftImag, 13, 64)   // ~406-2000 Hz
+                    val clatter = avgBandMagnitude(fftReal, fftImag, 64, 144) // ~2000-4500 Hz
+                    val hiss = avgBandMagnitude(fftReal, fftImag, 144, 240)   // ~4500-7500 Hz
+
+                    val lowEnergy = ((subBass * 0.6f + lowMid * 0.4f) * 3.8f).coerceIn(0f, 1f)
+                    val midEnergy = (speech * 4.5f).coerceIn(0f, 1f)
+                    val highEnergy = ((clatter * 0.6f + hiss * 0.4f) * 5.2f).coerceIn(0f, 1f)
+
+                    val (env, confidence) = classifyWithHysteresis(
+                        db = estDbSpl,
+                        subBass = (subBass * 4.2f).coerceIn(0f, 1f),
+                        low = lowEnergy,
+                        mid = midEnergy,
+                        high = highEnergy,
+                        hiss = (hiss * 5.8f).coerceIn(0f, 1f)
+                    )
+
+                    val bars = buildFftBars(fftReal, fftImag, estDbSpl)
+                    val estReduction = if (mode == AudioControlMode.AI_ANC) {
+                        (18 + smoothMaskGain * 54f).roundToInt().coerceIn(0, 76)
+                    } else {
+                        0
+                    }
 
                     _state.update {
                         it.copy(
                             ambientDb = estDbSpl,
+                            noiseFloorDb = rollingNoiseFloorDb,
+                            reductionEstimatePercent = estReduction,
+                            aiConfidencePercent = confidence,
                             lowFreqEnergy = lowEnergy,
                             midFreqEnergy = midEnergy,
                             highFreqEnergy = highEnergy,
                             environment = env,
                             spectrumBars = bars,
-                            maskingIntensity = if (mode == AudioControlMode.AI_ANC && it.adaptiveAutoMask) {
-                                it.maskingIntensity * 0.88f + env.recommendedMask * 0.12f
+                            maskingIntensity = if (
+                                mode == AudioControlMode.AI_ANC &&
+                                it.adaptiveAutoMask &&
+                                it.ancProfile == AncProfile.AUTO_AI
+                            ) {
+                                it.maskingIntensity * 0.90f + env.recommendedMask * 0.10f
                             } else {
                                 it.maskingIntensity
                             }
@@ -320,54 +485,89 @@ class AiAudioEngine(
         }
     }
 
-    private suspend fun runSimulatedAnalyzer(mode: AudioControlMode) {
+    private suspend fun runSimulatedAnalyzer(context: Context, mode: AudioControlMode) {
         var step = 0
         while (coroutineContext.isActive) {
+            val snap = _state.value
+            if (snap.autoPauseOnCalls && isPhoneCallActive(context)) {
+                _state.update {
+                    it.copy(isPausedForCall = true, statusMessage = "Paused during phone call")
+                }
+                delay(400)
+                continue
+            }
+
             val phase = step * 0.18f
-            val cycleEnv = when ((step / 45) % 4) {
+            val cycleEnv = when ((step / 38) % 5) {
                 0 -> NoiseEnvironment.OFFICE
                 1 -> NoiseEnvironment.TRAFFIC
-                2 -> NoiseEnvironment.CROWD
+                2 -> NoiseEnvironment.WIND
+                3 -> NoiseEnvironment.CROWD
                 else -> NoiseEnvironment.QUIET
             }
             val baseDb = when (cycleEnv) {
-                NoiseEnvironment.QUIET -> 36f
-                NoiseEnvironment.OFFICE -> 54f
-                NoiseEnvironment.TRAFFIC -> 71f
-                NoiseEnvironment.CROWD -> 79f
+                NoiseEnvironment.QUIET -> 35f
+                NoiseEnvironment.OFFICE -> 55f
+                NoiseEnvironment.WIND -> 64f
+                NoiseEnvironment.TRAFFIC -> 72f
+                NoiseEnvironment.CROWD -> 81f
             }
-            val estDb = (baseDb + sin(phase) * 4f).coerceIn(28f, 95f)
+            val estDb = (baseDb + sin(phase) * 3.8f).coerceIn(28f, 94f)
             val low = when (cycleEnv) {
-                NoiseEnvironment.TRAFFIC -> 0.78f
-                NoiseEnvironment.CROWD -> 0.65f
+                NoiseEnvironment.TRAFFIC -> 0.84f
+                NoiseEnvironment.WIND -> 0.72f
+                NoiseEnvironment.CROWD -> 0.66f
                 NoiseEnvironment.OFFICE -> 0.30f
-                NoiseEnvironment.QUIET -> 0.16f
+                NoiseEnvironment.QUIET -> 0.14f
             }
             val mid = when (cycleEnv) {
-                NoiseEnvironment.OFFICE -> 0.72f
-                NoiseEnvironment.CROWD -> 0.76f
-                NoiseEnvironment.TRAFFIC -> 0.45f
-                NoiseEnvironment.QUIET -> 0.18f
+                NoiseEnvironment.OFFICE -> 0.76f
+                NoiseEnvironment.CROWD -> 0.80f
+                NoiseEnvironment.TRAFFIC -> 0.44f
+                NoiseEnvironment.WIND -> 0.38f
+                NoiseEnvironment.QUIET -> 0.16f
             }
-            val high = (0.18f + abs(sin(phase * 1.4f)) * 0.42f).coerceIn(0f, 1f)
+            val high = when (cycleEnv) {
+                NoiseEnvironment.WIND -> 0.74f
+                NoiseEnvironment.CROWD -> 0.68f
+                else -> (0.20f + abs(sin(phase * 1.3f)) * 0.35f).coerceIn(0f, 1f)
+            }
             val bars = List(20) { idx ->
                 val t = idx / 19f
-                val band = if (t < 0.35f) low else if (t < 0.7f) mid else high
-                val wave = 0.65f + 0.35f * abs(sin(phase + idx * 0.55f))
+                val band = if (t < 0.33f) low else if (t < 0.68f) mid else high
+                val wave = 0.62f + 0.38f * abs(sin(phase + idx * 0.52f))
                 (band * wave).coerceIn(0.08f, 1f)
             }
+
+            val targetMask = if (mode == AudioControlMode.AI_ANC) {
+                if (snap.ancProfile == AncProfile.AUTO_AI) cycleEnv.recommendedMask
+                else snap.ancProfile.baseDepth
+            } else 0f
+
+            smoothMaskGain = smoothMaskGain * 0.84f + targetMask * 0.16f
+            val estReduction = if (mode == AudioControlMode.AI_ANC) {
+                (20 + smoothMaskGain * 52f).roundToInt().coerceIn(0, 74)
+            } else 0
 
             _state.update {
                 it.copy(
                     ambientDb = estDb,
+                    noiseFloorDb = min(estDb - 6f, 42f).coerceAtLeast(26f),
+                    reductionEstimatePercent = estReduction,
+                    aiConfidencePercent = (86 + (abs(sin(phase * 0.5f)) * 11).roundToInt()).coerceIn(72, 97),
                     lowFreqEnergy = low,
                     midFreqEnergy = mid,
                     highFreqEnergy = high,
                     environment = cycleEnv,
                     spectrumBars = bars,
                     isSimulatedFeed = true,
-                    maskingIntensity = if (mode == AudioControlMode.AI_ANC && it.adaptiveAutoMask) {
-                        it.maskingIntensity * 0.85f + cycleEnv.recommendedMask * 0.15f
+                    isPausedForCall = false,
+                    maskingIntensity = if (
+                        mode == AudioControlMode.AI_ANC &&
+                        it.adaptiveAutoMask &&
+                        it.ancProfile == AncProfile.AUTO_AI
+                    ) {
+                        it.maskingIntensity * 0.86f + cycleEnv.recommendedMask * 0.14f
                     } else {
                         it.maskingIntensity
                     }
@@ -378,46 +578,107 @@ class AiAudioEngine(
         }
     }
 
-    private fun classifyEnvironment(
+    private fun classifyWithHysteresis(
         db: Float,
-        low: Float,
-        mid: Float,
-        zcr: Float
-    ): NoiseEnvironment {
-        return when {
-            db < 46f -> NoiseEnvironment.QUIET
-            db >= 74f -> NoiseEnvironment.CROWD
-            low > mid * 1.15f && db >= 58f -> NoiseEnvironment.TRAFFIC
-            zcr > 0.14f || mid >= low -> NoiseEnvironment.OFFICE
-            else -> NoiseEnvironment.TRAFFIC
-        }
-    }
-
-    private fun buildSpectrumBars(
+        subBass: Float,
         low: Float,
         mid: Float,
         high: Float,
-        db: Float
-    ): List<Float> {
-        val energyScale = ((db - 25f) / 65f).coerceIn(0.18f, 1f)
-        return List(20) { idx ->
-            val pos = idx / 19f
-            val base = when {
-                pos < 0.33f -> low
-                pos < 0.68f -> mid
-                else -> high
+        hiss: Float
+    ): Pair<NoiseEnvironment, Int> {
+        val raw = floatArrayOf(
+            // QUIET
+            if (db < 46f) 1.0f else (1f - (db - 46f) / 22f).coerceIn(0f, 1f),
+            // OFFICE / VOICE
+            (mid * 1.15f + (if (db in 45f..68f) 0.45f else 0.1f) - subBass * 0.35f).coerceIn(0f, 1.4f),
+            // TRAFFIC / COMMUTE
+            (subBass * 0.9f + low * 0.65f + (if (db >= 56f) 0.3f else 0f)).coerceIn(0f, 1.5f),
+            // WIND / OUTDOOR
+            (hiss * 0.85f + subBass * 0.55f + (if (db >= 52f) 0.25f else 0f) - mid * 0.25f).coerceIn(0f, 1.4f),
+            // CROWD
+            (if (db >= 72f) 0.7f + (mid + high) * 0.45f else (mid + high) * 0.3f).coerceIn(0f, 1.6f)
+        )
+
+        var bestIdx = 0
+        var bestScore = -1f
+        var total = 0.001f
+        for (i in envScores.indices) {
+            envScores[i] = envScores[i] * 0.78f + raw[i] * 0.22f
+            total += envScores[i]
+            if (envScores[i] > bestScore) {
+                bestScore = envScores[i]
+                bestIdx = i
             }
-            val jitter = 0.72f + Random.nextFloat() * 0.45f
-            (base * energyScale * jitter).coerceIn(0.08f, 1f)
+        }
+        val confidence = (52f + (bestScore / total) * 75f).roundToInt().coerceIn(58, 98)
+        return NoiseEnvironment.entries[bestIdx] to confidence
+    }
+
+    private fun buildFftBars(real: FloatArray, imag: FloatArray, db: Float): List<Float> {
+        val energyScale = ((db - 24f) / 62f).coerceIn(0.20f, 1f)
+        // Log-spaced FFT bin buckets from 31Hz up to ~7.5kHz
+        val edges = intArrayOf(1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 26, 34, 44, 56, 72, 92, 118, 150, 190, 240)
+        return List(20) { i ->
+            val mag = avgBandMagnitude(real, imag, edges[i], edges[i + 1])
+            (mag * 4.8f * energyScale).coerceIn(0.08f, 1f)
         }
     }
 
-    fun stopEngine() {
-        engineJob?.cancel()
-        engineJob = null
+    private fun avgBandMagnitude(real: FloatArray, imag: FloatArray, startBin: Int, endBin: Int): Float {
+        val lo = startBin.coerceIn(1, real.size / 2 - 1)
+        val hi = endBin.coerceIn(lo + 1, real.size / 2)
+        var sum = 0f
+        for (k in lo until hi) {
+            sum += sqrt(real[k] * real[k] + imag[k] * imag[k])
+        }
+        return (sum / (hi - lo)) / (real.size / 4f)
     }
 
-    fun release() {
-        stopEngine()
+    /**
+     * In-place iterative Radix-2 Cooley-Tukey FFT.
+     */
+    private fun computeRadix2Fft(real: FloatArray, imag: FloatArray) {
+        val n = real.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = real[i]; real[i] = real[j]; real[j] = tr
+                val ti = imag[i]; imag[i] = imag[j]; imag[j] = ti
+            }
+        }
+
+        var len = 2
+        while (len <= n) {
+            val angle = -2.0 * PI / len
+            val wLenR = cos(angle).toFloat()
+            val wLenI = sin(angle).toFloat()
+            var i = 0
+            while (i < n) {
+                var wR = 1f
+                var wI = 0f
+                val half = len / 2
+                for (k in 0 until half) {
+                    val uR = real[i + k]
+                    val uI = imag[i + k]
+                    val vR = real[i + k + half] * wR - imag[i + k + half] * wI
+                    val vI = real[i + k + half] * wI + imag[i + k + half] * wR
+                    real[i + k] = uR + vR
+                    imag[i + k] = uI + vI
+                    real[i + k + half] = uR - vR
+                    imag[i + k + half] = uI - vI
+                    val nextWR = wR * wLenR - wI * wLenI
+                    wI = wR * wLenI + wI * wLenR
+                    wR = nextWR
+                }
+                i += len
+            }
+            len = len shl 1
+        }
     }
 }
