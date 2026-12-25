@@ -53,6 +53,8 @@ class AiVoiceAssistantManager(
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var suppressNextClientError = false
+    private var isRestarting = false
 
     init {
         initTts()
@@ -61,9 +63,16 @@ class AiVoiceAssistantManager(
     private fun loadInitialState(): AiVoiceState {
         val apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
         val baseUrl = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
-        val model = prefs.getString(KEY_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL
+        val savedModel = prefs.getString(KEY_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL
+        // Automatically migrate retired/EOL model IDs to the active fast Lightning model
+        val model = if (savedModel in RETIRED_MODELS) {
+            prefs.edit().putString(KEY_MODEL, DEFAULT_MODEL).apply()
+            DEFAULT_MODEL
+        } else {
+            savedModel
+        }
         val welcome = if (apiKey.isNotBlank()) {
-            "Nemotron is ready. Tap the mic to talk through your earbuds or give commands like 'battery' or 'bass boost'."
+            "Nemotron (${model.substringAfterLast('/')}) is ready. Tap the mic to talk or give earbuds commands."
         } else {
             "Tap the mic for instant earbuds voice commands, or add your Nemotron API key in Settings for full AI conversations."
         }
@@ -103,8 +112,8 @@ class AiVoiceAssistantManager(
                                         statusText = "Tap the mic to talk"
                                     )
                                 }
-                                if (_state.value.continuousMode && _state.value.isOpen) {
-                                    mainHandler.postDelayed({ startListening() }, 350)
+                                if (_state.value.continuousMode && _state.value.isOpen && !_state.value.isThinking) {
+                                    mainHandler.postDelayed({ startListening() }, 550)
                                 }
                             }
                         }
@@ -212,6 +221,7 @@ class AiVoiceAssistantManager(
             _state.update { it.copy(errorMessage = "Allow microphone permission to talk.") }
             return
         }
+        if (isRestarting) return
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
                 _state.update {
@@ -223,108 +233,139 @@ class AiVoiceAssistantManager(
                 return@post
             }
 
-            if (_state.value.useEarbudsMic) {
-                routeBluetoothMic(true)
+            // Safely tear down any previous recognizer before creating a fresh one to avoid ERROR_CLIENT (code 5)
+            val hadExisting = speechRecognizer != null
+            if (hadExisting) {
+                isRestarting = true
+                suppressNextClientError = true
+                try {
+                    speechRecognizer?.cancel()
+                    speechRecognizer?.destroy()
+                } catch (_: Throwable) {
+                }
+                speechRecognizer = null
+                mainHandler.postDelayed({
+                    isRestarting = false
+                    createAndStartRecognizer()
+                }, 220)
+            } else {
+                createAndStartRecognizer()
             }
+        }
+    }
 
-            try {
-                speechRecognizer?.destroy()
-                val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
-                speechRecognizer = recognizer
-                recognizer.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        _state.update {
-                            it.copy(
-                                isListening = true,
-                                partialTranscript = "",
-                                errorMessage = null,
-                                statusText = "Listening..."
-                            )
-                        }
+    private fun createAndStartRecognizer() {
+        if (!_state.value.isOpen) return
+        suppressNextClientError = false
+
+        if (_state.value.useEarbudsMic) {
+            routeBluetoothMic(true)
+        }
+
+        try {
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+            speechRecognizer = recognizer
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    _state.update {
+                        it.copy(
+                            isListening = true,
+                            partialTranscript = "",
+                            errorMessage = null,
+                            statusText = "Listening..."
+                        )
                     }
-
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {
-                        _state.update { it.copy(statusText = "Processing...") }
-                    }
-
-                    override fun onError(error: Int) {
-                        routeBluetoothMic(false)
-                        val msg = when (error) {
-                            SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — try again."
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
-                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording issue."
-                            SpeechRecognizer.ERROR_NETWORK -> "Network needed for speech-to-text."
-                            else -> "Voice input stopped (code $error)."
-                        }
-                        _state.update {
-                            it.copy(
-                                isListening = false,
-                                partialTranscript = "",
-                                statusText = msg
-                            )
-                        }
-                    }
-
-                    override fun onResults(results: Bundle?) {
-                        routeBluetoothMic(false)
-                        val spoken = results
-                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            ?.trim()
-                            .orEmpty()
-                        _state.update { it.copy(isListening = false, partialTranscript = "") }
-                        if (spoken.isNotBlank()) {
-                            submitUserText(spoken)
-                        } else {
-                            _state.update { it.copy(statusText = "Tap the mic to talk") }
-                        }
-                    }
-
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        val partial = partialResults
-                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            .orEmpty()
-                        if (partial.isNotBlank()) {
-                            _state.update { it.copy(partialTranscript = partial) }
-                        }
-                    }
-
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(
-                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                    )
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
-                recognizer.startListening(intent)
-            } catch (t: Throwable) {
-                routeBluetoothMic(false)
-                _state.update {
-                    it.copy(
-                        isListening = false,
-                        errorMessage = "Could not start mic: ${t.localizedMessage}"
-                    )
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    _state.update { it.copy(statusText = "Processing...") }
                 }
+
+                override fun onError(error: Int) {
+                    routeBluetoothMic(false)
+                    if (error == SpeechRecognizer.ERROR_CLIENT && suppressNextClientError) {
+                        suppressNextClientError = false
+                        return
+                    }
+                    val msg = when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — tap mic to try again."
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard — tap mic to talk."
+                        SpeechRecognizer.ERROR_AUDIO -> "Mic audio issue — check earbuds connection."
+                        SpeechRecognizer.ERROR_NETWORK -> "Network needed for speech-to-text."
+                        SpeechRecognizer.ERROR_CLIENT -> "Mic paused — tap to talk again."
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Mic busy — wait a moment and tap again."
+                        else -> "Tap the mic to talk again."
+                    }
+                    _state.update {
+                        it.copy(
+                            isListening = false,
+                            partialTranscript = "",
+                            statusText = msg
+                        )
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    routeBluetoothMic(false)
+                    val spoken = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    _state.update { it.copy(isListening = false, partialTranscript = "") }
+                    if (spoken.isNotBlank()) {
+                        submitUserText(spoken)
+                    } else {
+                        _state.update { it.copy(statusText = "Tap the mic to talk") }
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        .orEmpty()
+                    if (partial.isNotBlank()) {
+                        _state.update { it.copy(partialTranscript = partial) }
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            recognizer.startListening(intent)
+        } catch (t: Throwable) {
+            routeBluetoothMic(false)
+            _state.update {
+                it.copy(
+                    isListening = false,
+                    errorMessage = "Could not start mic: ${t.localizedMessage}"
+                )
             }
         }
     }
 
     fun stopListening() {
         mainHandler.post {
+            suppressNextClientError = true
             try {
-                speechRecognizer?.stopListening()
                 speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
             } catch (_: Throwable) {
             }
+            speechRecognizer = null
             routeBluetoothMic(false)
             _state.update {
                 it.copy(
@@ -370,7 +411,7 @@ class AiVoiceAssistantManager(
             .takeLast(8)
 
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
+            var result = withContext(Dispatchers.IO) {
                 requestChatCompletion(
                     endpoint = current.apiBaseUrl,
                     apiKey = apiKey,
@@ -378,6 +419,24 @@ class AiVoiceAssistantManager(
                     history = historySnapshot
                 )
             }
+
+            // If user's saved model is retired (410) or missing (404), auto-retry with live Lightning model
+            val errMsg = result.exceptionOrNull()?.message.orEmpty()
+            if (result.isFailure &&
+                current.modelName != DEFAULT_MODEL &&
+                (errMsg.contains("HTTP 410") || errMsg.contains("HTTP 404") || errMsg.contains("end of life"))
+            ) {
+                saveApiSettings(apiKey, current.apiBaseUrl, DEFAULT_MODEL)
+                result = withContext(Dispatchers.IO) {
+                    requestChatCompletion(
+                        endpoint = current.apiBaseUrl,
+                        apiKey = apiKey,
+                        model = DEFAULT_MODEL,
+                        history = historySnapshot
+                    )
+                }
+            }
+
             result.onSuccess { reply ->
                 val clean = cleanForSpeech(reply)
                 _state.update {
@@ -441,7 +500,7 @@ class AiVoiceAssistantManager(
                 put("model", model)
                 put("messages", messagesArr)
                 put("temperature", 0.6)
-                put("max_tokens", 180)
+                put("max_tokens", 320)
             }
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -466,17 +525,16 @@ class AiVoiceAssistantManager(
             }
 
             val json = JSONObject(body)
-            val content = json.optJSONArray("choices")
+            val msgObj = json.optJSONArray("choices")
                 ?.optJSONObject(0)
                 ?.optJSONObject("message")
-                ?.optString("content")
-                ?.trim()
-                .orEmpty()
+            val rawContent = msgObj?.optString("content")?.trim().orEmpty()
+            val clean = rawContent.replace(Regex("<think>[\\s\\S]*?</think>"), "").trim()
 
-            if (content.isBlank()) {
+            if (clean.isBlank()) {
                 Result.failure(IllegalStateException("Empty reply from model"))
             } else {
-                Result.success(content)
+                Result.success(clean)
             }
         } catch (t: Throwable) {
             Result.failure(t)
@@ -541,7 +599,8 @@ class AiVoiceAssistantManager(
     }
 
     private fun cleanForSpeech(raw: String): String {
-        return raw.replace("**", "")
+        return raw.replace(Regex("<think>[\\s\\S]*?</think>"), "")
+            .replace("**", "")
             .replace("__", "")
             .replace("`", "")
             .trim()
@@ -549,6 +608,7 @@ class AiVoiceAssistantManager(
 
     fun release() {
         mainHandler.post {
+            suppressNextClientError = true
             try {
                 speechRecognizer?.destroy()
             } catch (_: Throwable) {
@@ -570,6 +630,11 @@ class AiVoiceAssistantManager(
         private const val KEY_BASE_URL = "nemotron_base_url"
         private const val KEY_MODEL = "nemotron_model"
         const val DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-        const val DEFAULT_MODEL = "nvidia/llama-3.1-nemotron-nano-8b-v1"
+        const val DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+        private val RETIRED_MODELS = setOf(
+            "nvidia/llama-3.1-nemotron-nano-8b-v1",
+            "nvidia/nemotron-mini-4b-instruct",
+            "nvidia/llama-3.3-nemotron-super-49b-v1"
+        )
     }
 }

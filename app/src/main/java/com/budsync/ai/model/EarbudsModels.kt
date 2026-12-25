@@ -176,7 +176,7 @@ data class AiVoiceState(
     val useEarbudsMic: Boolean = true,
     val hasApiKey: Boolean = false,
     val apiBaseUrl: String = "https://integrate.api.nvidia.com/v1/chat/completions",
-    val modelName: String = "nvidia/llama-3.1-nemotron-nano-8b-v1",
+    val modelName: String = "nvidia/nemotron-3.5-lightning-30b-a3b",
     val statusText: String = "Tap the mic to talk with your earbuds",
     val errorMessage: String? = null,
     val messages: List<AiChatMessage> = emptyList()

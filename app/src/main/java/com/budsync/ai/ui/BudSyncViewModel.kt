@@ -248,14 +248,22 @@ class BudSyncViewModel(application: Application) : AndroidViewModel(application)
                 previousTrack()
                 "Went back to the previous track."
             }
-            q.contains("stop finding") -> {
+            (q.contains("stop") || q.startsWith("top ") || q.contains("off") || q.contains("cancel") || q.contains("quiet")) &&
+                (q.contains("find") || q.contains("chime") || q.contains("beep") || q.contains("ring") ||
+                    q.contains("airbud") || q.contains("air bud") || q.contains("airbor") || q.contains("earbud") || q.contains("earpod")) -> {
                 if (findState.value.isPlaying) toggleFindChime()
                 "Stopped the locating chime."
             }
-            q.contains("find my") || q.contains("locate") -> {
+            (q.contains("find") || q.contains("locate") || q.contains("where are my")) &&
+                (q.contains("earbud") || q.contains("earpod") || q.contains("airbud") ||
+                    q.contains("air bud") || q.contains("airpod") || q.contains("bud") || q.contains("pod") || q.contains("headphone")) -> {
                 selectTab(AppTab.FIND)
                 if (!findState.value.isPlaying) toggleFindChime()
                 "Please remove your earbuds first. Playing the locating chime now."
+            }
+            q.contains("pause") || q.contains("resume") || q.contains("play music") || q.contains("play song") -> {
+                playPause()
+                "Toggled playback."
             }
             q.contains("swap") && (q.contains("left") || q.contains("right") || q.contains("dual") || q.contains("earbud")) -> {
                 swapDualChannels()

@@ -594,9 +594,9 @@ private fun NemotronSettingsDialog(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(
-                        "nvidia/llama-3.1-nemotron-nano-8b-v1" to "Nano 8B",
-                        "nvidia/nemotron-mini-4b-instruct" to "Mini 4B",
-                        "nvidia/llama-3.3-nemotron-super-49b-v1" to "Super 49B"
+                        "nvidia/nemotron-3.5-lightning-30b-a3b" to "Lightning 3.5",
+                        "nvidia/nemotron-3.5-bolt-e4b" to "Bolt E4B",
+                        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" to "Nano Omni"
                     ).forEach { (id, label) ->
                         FilterChip(
                             selected = model == id,
