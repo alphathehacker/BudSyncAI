@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.budsync.ai.model.AppTab
 import com.budsync.ai.ui.BudSyncViewModel
+import com.budsync.ai.ui.components.AiTalkDialog
 import com.budsync.ai.ui.components.ConnectionPopupDialog
 import com.budsync.ai.ui.screens.AiSoundScreen
 import com.budsync.ai.ui.screens.DualPlayScreen
@@ -73,6 +74,7 @@ private fun BudSyncApp(viewModel: BudSyncViewModel = viewModel()) {
     val eqState by viewModel.eqState.collectAsStateWithLifecycle()
     val findState by viewModel.findState.collectAsStateWithLifecycle()
     val dualState by viewModel.dualPlayState.collectAsStateWithLifecycle()
+    val aiVoiceState by viewModel.aiVoiceState.collectAsStateWithLifecycle()
     var hasMicPermission by remember { mutableStateOf(viewModel.hasMicPermission()) }
 
     val btPermissionsLauncher = rememberLauncherForActivityResult(
@@ -194,7 +196,9 @@ private fun BudSyncApp(viewModel: BudSyncViewModel = viewModel()) {
                             } catch (_: Throwable) {
                             }
                         },
-                        onRequestBtPermission = requestBluetoothPermissions
+                        onRequestBtPermission = requestBluetoothPermissions,
+                        aiHasKey = aiVoiceState.hasApiKey,
+                        onOpenAiTalk = { viewModel.openAiTalk() }
                     )
 
                     AppTab.AI_SOUND -> AiSoundScreen(
@@ -264,5 +268,27 @@ private fun BudSyncApp(viewModel: BudSyncViewModel = viewModel()) {
             viewModel.dismissConnectionPopup()
             viewModel.selectTab(AppTab.EQUALIZER)
         }
+    )
+
+    AiTalkDialog(
+        state = aiVoiceState,
+        initialApiKey = viewModel.getSavedNemotronKey(),
+        onDismiss = { viewModel.closeAiTalk() },
+        onToggleListen = {
+            if (!hasMicPermission) {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                viewModel.toggleAiListening()
+            }
+        },
+        onSendText = { viewModel.sendAiText(it) },
+        onClearChat = { viewModel.clearAiChat() },
+        onSpeakRepliesChange = { viewModel.setAiSpeakReplies(it) },
+        onContinuousModeChange = { viewModel.setAiContinuousMode(it) },
+        onUseEarbudsMicChange = { viewModel.setAiUseEarbudsMic(it) },
+        onSaveApiSettings = { key, url, model ->
+            viewModel.saveNemotronSettings(key, url, model)
+        },
+        onClearApiKey = { viewModel.clearNemotronKey() }
     )
 }

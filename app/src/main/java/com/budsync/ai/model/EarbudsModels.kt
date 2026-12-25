@@ -155,3 +155,29 @@ data class DualPlayState(
     val pureIsolation: Boolean = true,
     val isDemoTonePlaying: Boolean = false
 )
+
+enum class ChatRole { USER, ASSISTANT, SYSTEM }
+
+data class AiChatMessage(
+    val id: Long,
+    val role: ChatRole,
+    val text: String,
+    val isCommand: Boolean = false
+)
+
+data class AiVoiceState(
+    val isOpen: Boolean = false,
+    val isListening: Boolean = false,
+    val isThinking: Boolean = false,
+    val isSpeaking: Boolean = false,
+    val partialTranscript: String = "",
+    val speakReplies: Boolean = true,
+    val continuousMode: Boolean = false,
+    val useEarbudsMic: Boolean = true,
+    val hasApiKey: Boolean = false,
+    val apiBaseUrl: String = "https://integrate.api.nvidia.com/v1/chat/completions",
+    val modelName: String = "nvidia/llama-3.1-nemotron-nano-8b-v1",
+    val statusText: String = "Tap the mic to talk with your earbuds",
+    val errorMessage: String? = null,
+    val messages: List<AiChatMessage> = emptyList()
+)

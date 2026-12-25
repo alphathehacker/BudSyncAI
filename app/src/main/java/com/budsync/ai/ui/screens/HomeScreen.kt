@@ -83,7 +83,9 @@ fun HomeScreen(
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onOpenSettings: () -> Unit,
-    onRequestBtPermission: () -> Unit
+    onRequestBtPermission: () -> Unit,
+    aiHasKey: Boolean = false,
+    onOpenAiTalk: () -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -277,6 +279,74 @@ fun HomeScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Talk with AI (Earbuds Voice Assistant)
+        item {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = AccentViolet.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, AccentViolet.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .clickable { onOpenAiTalk() }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(AccentViolet.copy(alpha = 0.25f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "Talk with AI",
+                                tint = AccentViolet,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "Talk with AI",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = if (aiHasKey) {
+                                    "Nemotron connected • Tap to speak via earbuds"
+                                } else {
+                                    "Voice commands + add Nemotron key for AI chat"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (aiHasKey) AccentEmerald else TextSecondary
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = AccentViolet
+                    ) {
+                        Text(
+                            text = "TALK",
+                            color = Color(0xFF1E1038),
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }
